@@ -1,6 +1,7 @@
 #include "ProcessMemory.h"
 #include "Process.h"
 #include "../Misc/Trace.hpp"
+#include "../DriverControl/DriverControl.h"
 
 namespace blackbone
 {
@@ -97,6 +98,10 @@ NTSTATUS ProcessMemory::Read( ptr_t dwAddress, size_t dwSize, PVOID pResult, boo
     // Simple read
     if (!handleHoles)
     {
+        // Route through the loaded driver (KKYUM) when available
+        if (Driver().loaded())
+            return Driver().ReadMem( _process->pid(), dwAddress, dwSize, pResult );
+
         return _core.native()->ReadProcessMemoryT( dwAddress, pResult, dwSize, &dwRead );
     }
     // Read all committed memory regions
@@ -115,12 +120,19 @@ NTSTATUS ProcessMemory::Read( ptr_t dwAddress, size_t dwSize, PVOID pResult, boo
 
             uint64_t region_ptr = memptr - dwAddress;
 
-            auto status = _core.native()->ReadProcessMemoryT(
-                mbi.BaseAddress,
-                reinterpret_cast<uint8_t*>(pResult) + region_ptr,
-                static_cast<size_t>(mbi.RegionSize),
-                &dwRead
-            );
+            auto status = Driver().loaded()
+                ? Driver().ReadMem(
+                    _process->pid(),
+                    mbi.BaseAddress,
+                    static_cast<ptr_t>(mbi.RegionSize),
+                    reinterpret_cast<uint8_t*>(pResult) + region_ptr
+                )
+                : _core.native()->ReadProcessMemoryT(
+                    mbi.BaseAddress,
+                    reinterpret_cast<uint8_t*>(pResult) + region_ptr,
+                    static_cast<size_t>(mbi.RegionSize),
+                    &dwRead
+                );
 
             if (!NT_SUCCESS( status ))
                 return status;
@@ -166,6 +178,10 @@ NTSTATUS ProcessMemory::Read( const std::vector<ptr_t>& adrList, size_t dwSize, 
 /// <returns>Status</returns>
 NTSTATUS ProcessMemory::Write( ptr_t pAddress, size_t dwSize, const void* pData )
 {
+    // Route through the loaded driver (KKYUM) when available
+    if (Driver().loaded())
+        return Driver().WriteMem( _process->pid(), pAddress, dwSize, const_cast<void*>(pData) );
+
     return _core.native()->WriteProcessMemoryT( pAddress, pData, dwSize );
 }
 

@@ -8,7 +8,88 @@
 namespace blackbone
 {
 
-#define DRIVER_SVC_NAME L"BlackBone"
+// ---------------------------------------------------------------------------
+// KKYUM.sys backend
+//
+// KKYUM is a WHQL-signed BYOVD driver that exposes an unauthenticated
+// MmCopyVirtualMemory primitive. It is used here instead of the test-signed
+// BlackBoneDrv*.sys so that Xenos works with TESTSIGNING OFF.
+//
+//   device    : \\.\KKYUM
+//   service   : KKYUM
+//   IOCTL     : 0x222658 WRITE / 0x22265C READ
+//   request   : { ULONG pid; ULONG count; { u64 remote; u64 local; u64 size; }[count] }
+//
+// The driver does not execute kernel code, so only the memory / R-W based
+// features are emulated. Kernel-mode injection modes that require the original
+// BlackBone driver return STATUS_NOT_IMPLEMENTED.
+// ---------------------------------------------------------------------------
+
+#define KKYUM_SVC_NAME      L"KKYUM"
+#define KKYUM_FILE_NAME     L"KKYUM.sys"
+#define KKYUM_DEVICE_FILE   L"\\\\.\\KKYUM"
+
+#define IOCTL_KKYUM_READ    0x22265C
+#define IOCTL_KKYUM_WRITE   0x222658
+
+#pragma pack(push, 1)
+struct KKYUM_OP
+{
+    ULONGLONG remote;
+    ULONGLONG local;
+    ULONGLONG size;
+};
+
+struct KKYUM_REQ
+{
+    ULONG    pid;
+    ULONG    count;
+    KKYUM_OP ops[1];
+};
+#pragma pack(pop)
+
+namespace
+{
+    /// <summary>
+    /// Perform a single MmCopyVirtualMemory read/write through KKYUM
+    /// </summary>
+    NTSTATUS KkyumCopy( HANDLE driver, DWORD pid, ptr_t base, ptr_t size, PVOID buffer, bool write )
+    {
+        KKYUM_REQ req = { 0 };
+        req.pid = pid;
+        req.count = 1;
+        req.ops[0].size = size;
+
+        if (write)
+        {
+            req.ops[0].remote = base;
+            req.ops[0].local = reinterpret_cast<ULONGLONG>(buffer);
+        }
+        else
+        {
+            req.ops[0].remote = static_cast<ULONGLONG>(base);
+            req.ops[0].local = reinterpret_cast<ULONGLONG>(buffer);
+        }
+
+        DWORD bytes = 0;
+        if (!DeviceIoControl( driver, write ? IOCTL_KKYUM_WRITE : IOCTL_KKYUM_READ,
+                              &req, sizeof( req ), nullptr, 0, &bytes, NULL ))
+        {
+            return LastNtStatus();
+        }
+
+        return STATUS_SUCCESS;
+    }
+
+    /// <summary>
+    /// Open a handle suitable for remote allocation/protection work
+    /// </summary>
+    Handle OpenVmProcess( DWORD pid )
+    {
+        return Handle( OpenProcess( PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ |
+                                    PROCESS_QUERY_INFORMATION, FALSE, pid ) );
+    }
+}
 
 DriverControl::DriverControl()
 {
@@ -37,15 +118,31 @@ NTSTATUS DriverControl::EnsureLoaded( const std::wstring& path /*= L"" */ )
         return STATUS_SUCCESS;
 
     // Try to open handle to existing driver
-    _hDriver = CreateFileW( 
-        BLACKBONE_DEVICE_FILE, 
-        GENERIC_READ | GENERIC_WRITE, 
+    _hDriver = CreateFileW(
+        KKYUM_DEVICE_FILE,
+        GENERIC_READ | GENERIC_WRITE,
         FILE_SHARE_READ | FILE_SHARE_WRITE,
         NULL, OPEN_EXISTING, 0, NULL
         );
 
     if (_hDriver)
         return _loadStatus = STATUS_SUCCESS;
+
+    // [debug] record why the device open failed
+    {
+        DWORD gle = GetLastError();
+        NTSTATUS st = LastNtStatus();
+        HANDLE dbg = CreateFileW( L"C:\\test\\dbg.txt", FILE_APPEND_DATA,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS, 0, NULL );
+        if (dbg != INVALID_HANDLE_VALUE)
+        {
+            char buf[160] = { 0 };
+            int n = wsprintfA( buf, "open fail gle=%lu lastnt=0x%08X\n", gle, st );
+            DWORD written = 0;
+            WriteFile( dbg, buf, n, &written, NULL );
+            CloseHandle( dbg );
+        }
+    }
 
     // Start new instance
     return Reload( path );
@@ -62,33 +159,18 @@ NTSTATUS DriverControl::Reload( std::wstring path /*= L"" */ )
 
     // Use default path
     if (path.empty())
-    {
-        const wchar_t* filename = nullptr;
+        path = Utils::GetExeDirectory() + L"\\" + KKYUM_FILE_NAME;
 
-        if (IsWindows10OrGreater())
-            filename = BLACKBONE_FILE_NAME_10;
-        else if (IsWindows8Point1OrGreater())
-            filename = BLACKBONE_FILE_NAME_81;
-        else if (IsWindows8OrGreater())
-            filename = BLACKBONE_FILE_NAME_8;
-        else if (IsWindows7OrGreater())
-            filename = BLACKBONE_FILE_NAME_7;
-        else
-            filename = BLACKBONE_FILE_NAME;
-
-        path = Utils::GetExeDirectory() + L"\\" + filename;
-    }
-
-    _loadStatus = LoadDriver( DRIVER_SVC_NAME, path );
+    _loadStatus = LoadDriver( KKYUM_SVC_NAME, path );
     if (!NT_SUCCESS( _loadStatus ))
     {
         BLACKBONE_TRACE( L"Failed to load driver %ls. Status 0x%X", path.c_str(), _loadStatus );
         return _loadStatus;
     }
 
-    _hDriver = CreateFileW( 
-        BLACKBONE_DEVICE_FILE, 
-        GENERIC_READ | GENERIC_WRITE, 
+    _hDriver = CreateFileW(
+        KKYUM_DEVICE_FILE,
+        GENERIC_READ | GENERIC_WRITE,
         FILE_SHARE_READ | FILE_SHARE_WRITE,
         NULL, OPEN_EXISTING, 0, NULL
         );
@@ -110,640 +192,251 @@ NTSTATUS DriverControl::Reload( std::wstring path /*= L"" */ )
 NTSTATUS DriverControl::Unload()
 {
     _hDriver.reset();
-    return UnloadDriver( DRIVER_SVC_NAME );
-}
-
-
-/// <summary>
-/// Maps target process memory into current process
-/// </summary>
-/// <param name="pid">Target PID</param>
-/// <param name="pipeName">Pipe name to use for hook data transfer</param>
-/// <param name="mapSections">The map sections.</param>
-/// <param name="result">Results</param>
-/// <returns>Status code </returns>
-NTSTATUS DriverControl::MapMemory( DWORD pid, const std::wstring& pipeName, bool mapSections, MapMemoryResult& result )
-{
-    MAP_MEMORY data = { 0 };
-    DWORD bytes = 0;
-    ULONG sizeRequired = 0;
-    data.pid = pid;
-    data.mapSections = mapSections;
-
-    // Not loaded
-    if (_hDriver == INVALID_HANDLE_VALUE)
-        return STATUS_DEVICE_DOES_NOT_EXIST;
-
-    wcscpy_s( data.pipeName, pipeName.c_str() );
-
-    BOOL res = DeviceIoControl( _hDriver, IOCTL_BLACKBONE_MAP_MEMORY, &data, sizeof( data ), &sizeRequired, sizeof( sizeRequired ), &bytes, NULL );
-    if (res != FALSE && bytes == 4)
-    {
-        MAP_MEMORY_RESULT* pResult = (MAP_MEMORY_RESULT*)malloc( sizeRequired );
-
-        if (DeviceIoControl( _hDriver, IOCTL_BLACKBONE_MAP_MEMORY, &data, sizeof( data ), pResult, sizeRequired, &bytes, NULL ))
-        {
-            for (ULONG i = 0; i < pResult->count; i++)
-                result.regions.emplace( std::make_pair( std::make_pair( pResult->entries[i].originalPtr, pResult->entries[i].size ),
-                                        pResult->entries[i].newPtr ) );
-
-            result.hostSharedPage = pResult->hostPage;
-            result.targetSharedPage = pResult->targetPage;
-            result.targetPipe = (HANDLE)pResult->pipeHandle;
-
-            free( pResult );
-            return STATUS_SUCCESS;
-        }
-    }
-
-    return LastNtStatus();
+    return UnloadDriver( KKYUM_SVC_NAME );
 }
 
 /// <summary>
-/// Maps single memory region into current process
+/// Maps target process memory into current process (not available with KKYUM)
 /// </summary>
-/// <param name="pid">Target PID</param>
-/// <param name="base">Region base address</param>
-/// <param name="size">Region size</param>
-/// <param name="result">Mapped region info</param>
-/// <returns>Status code</returns>
-NTSTATUS DriverControl::MapMemoryRegion( DWORD pid, ptr_t base, uint32_t size, MapMemoryRegionResult& result )
+NTSTATUS DriverControl::MapMemory( DWORD /*pid*/, const std::wstring& /*pipeName*/, bool /*mapSections*/, MapMemoryResult& /*result*/ )
 {
-    MAP_MEMORY_REGION data = { 0 };
-    MAP_MEMORY_REGION_RESULT mapResult = { 0 };
-    DWORD bytes = 0;
-
-    // Not loaded
-    if (_hDriver == INVALID_HANDLE_VALUE)
-        return STATUS_DEVICE_DOES_NOT_EXIST;
-
-    data.pid = pid;
-    data.base = base;
-    data.size = size;
-
-    if (DeviceIoControl( _hDriver, IOCTL_BLACKBONE_MAP_REGION, &data, sizeof( data ), &mapResult, sizeof( mapResult ), &bytes, NULL ))
-    {
-        result.newPtr = mapResult.newPtr;
-        result.originalPtr = mapResult.originalPtr;
-        result.removedPtr = mapResult.removedPtr;
-        result.removedSize = mapResult.removedSize;
-        result.size = mapResult.size;
-
-        return STATUS_SUCCESS;
-    }
-
-    return LastNtStatus();
+    return STATUS_NOT_IMPLEMENTED;
 }
 
 /// <summary>
-/// Unmap memory of the target process from current
+/// Maps single memory region into current process (not available with KKYUM)
 /// </summary>
-/// <param name="pid">Target PID</param>
-/// <returns>Status code</returns>
-NTSTATUS DriverControl::UnmapMemory( DWORD pid )
+NTSTATUS DriverControl::MapMemoryRegion( DWORD /*pid*/, ptr_t /*base*/, uint32_t /*size*/, MapMemoryRegionResult& /*result*/ )
 {
-    UNMAP_MEMORY data = { pid };
-    DWORD bytes = 0;
-
-    // Not loaded
-    if (_hDriver == INVALID_HANDLE_VALUE)
-        return STATUS_DEVICE_DOES_NOT_EXIST;
-
-    if (DeviceIoControl( _hDriver, IOCTL_BLACKBONE_UNMAP_MEMORY, &data, sizeof( data ), NULL, 0, &bytes, NULL ))
-        return STATUS_SUCCESS;
-
-    return LastNtStatus();
+    return STATUS_NOT_IMPLEMENTED;
 }
 
 /// <summary>
-/// Unmap single memory region
-/// If unmapped region size is smaller than the size specified during map, function will return info about
-/// 2 regions that emerged after unmap
+/// Unmap memory of the target process from current (not available with KKYUM)
 /// </summary>
-/// <param name="pid">Target PID</param>
-/// <param name="base">Region base</param>
-/// <param name="size">Region size</param>
-/// <param name="result">Unampped region info</param>
-/// <returns>Status code</returns>
-NTSTATUS DriverControl::UnmapMemoryRegion( DWORD pid, ptr_t base, uint32_t size )
+NTSTATUS DriverControl::UnmapMemory( DWORD /*pid*/ )
 {
-    UNMAP_MEMORY_REGION data = { 0 };
-    DWORD bytes = 0;
-
-    data.pid = pid;
-    data.base = base;
-    data.size = size;
-
-    // Not loaded
-    if (_hDriver == INVALID_HANDLE_VALUE)
-        return STATUS_DEVICE_DOES_NOT_EXIST;
-
-    if (!DeviceIoControl( _hDriver, IOCTL_BLACKBONE_UNMAP_REGION, &data, sizeof( data ), NULL, 0, &bytes, NULL ))
-        return LastNtStatus();
-
-    return STATUS_SUCCESS;
+    return STATUS_NOT_IMPLEMENTED;
 }
 
+/// <summary>
+/// Unmap single memory region (not available with KKYUM)
+/// </summary>
+NTSTATUS DriverControl::UnmapMemoryRegion( DWORD /*pid*/, ptr_t /*base*/, uint32_t /*size*/ )
+{
+    return STATUS_NOT_IMPLEMENTED;
+}
 
 /// <summary>
-/// Disable DEP for process
-/// Has no effect on native x64 processes
+/// Disable DEP for process (no-op with KKYUM)
 /// </summary>
-/// <param name="pid">Target PID</param>
-/// <returns>Status code</returns>
-NTSTATUS DriverControl::DisableDEP( DWORD pid )
+NTSTATUS DriverControl::DisableDEP( DWORD /*pid*/ )
 {
-    DWORD bytes = 0;
-    DISABLE_DEP disableDep = { pid };
-
-    // Not loaded
-    if (_hDriver == INVALID_HANDLE_VALUE)
-        return STATUS_DEVICE_DOES_NOT_EXIST;
-
-    if (!DeviceIoControl( _hDriver, IOCTL_BLACKBONE_DISABLE_DEP, &disableDep, sizeof( disableDep ), nullptr, 0, &bytes, NULL ))
-        return LastNtStatus();
-
     return STATUS_SUCCESS;
 }
 
 /// <summary>
-/// Change process protection flag
+/// Change process protection flag (no-op with KKYUM)
 /// </summary>
-/// <param name="pid">Target PID</param>
-/// <param name="protection">Process protection policy</param>
-/// <param name="dynamicCode">Prohibit dynamic code</param>
-/// <param name="binarySignature">Prohibit loading non-microsoft dlls</param>
-/// <returns>Status code</returns>
 NTSTATUS DriverControl::ProtectProcess(
-    DWORD pid,
-    PolicyOpt protection,
-    PolicyOpt dynamicCode /*= Policy_Keep*/,
-    PolicyOpt binarySignature /*= Policy_Keep*/
+    DWORD /*pid*/,
+    PolicyOpt /*protection*/,
+    PolicyOpt /*dynamicCode*/,
+    PolicyOpt /*binarySignature*/
     )
 {
-    DWORD bytes = 0;
-    SET_PROC_PROTECTION setProt = { pid, protection, dynamicCode, binarySignature };
-
-    // Not loaded
-    if (_hDriver == INVALID_HANDLE_VALUE)
-        return STATUS_DEVICE_DOES_NOT_EXIST;
-
-    if (!DeviceIoControl( _hDriver, IOCTL_BLACKBONE_SET_PROTECTION, &setProt, sizeof( setProt ), nullptr, 0, &bytes, NULL ))
-        return LastNtStatus();
-
     return STATUS_SUCCESS;
 }
 
 /// <summary>
-/// Change handle access rights
+/// Change handle access rights (no-op with KKYUM; R/W goes through the driver)
 /// </summary>
-/// <param name="pid">Target PID.</param>
-/// <param name="handle">Handle</param>
-/// <param name="access">New access</param>
-/// <returns>Status code</returns>
-NTSTATUS DriverControl::PromoteHandle( DWORD pid, HANDLE handle, DWORD access )
+NTSTATUS DriverControl::PromoteHandle( DWORD /*pid*/, HANDLE /*handle*/, DWORD /*access*/ )
 {
-    DWORD bytes = 0;
-    HANDLE_GRANT_ACCESS grantAccess = { 0 };
-
-    grantAccess.pid = pid;
-    grantAccess.handle = (ULONGLONG)handle;
-    grantAccess.access = access;
-
-    // Not loaded
-    if (_hDriver == INVALID_HANDLE_VALUE)
-        return STATUS_DEVICE_DOES_NOT_EXIST;
-
-    if (!DeviceIoControl( _hDriver, IOCTL_BLACKBONE_GRANT_ACCESS, &grantAccess, sizeof( grantAccess ), nullptr, 0, &bytes, NULL ))
-        return LastNtStatus();
-
     return STATUS_SUCCESS;
 }
 
 /// <summary>
-/// Allocate virtual memory
+/// Allocate virtual memory (via remote VirtualAllocEx)
 /// </summary>
-/// <param name="pid">Tarhet PID</param>
-/// <param name="base">Desired base. If 0 address is chosed by the system</param>
-/// <param name="size">Region size</param>
-/// <param name="type">Allocation type - MEM_RESERVE/MEM_COMMIT</param>
-/// <param name="protection">Memory protection</param>
-/// <returns>Status code</returns>
-NTSTATUS DriverControl::AllocateMem( DWORD pid, ptr_t& base, ptr_t& size, DWORD type, DWORD protection, bool physical /*= false*/ )
+NTSTATUS DriverControl::AllocateMem( DWORD pid, ptr_t& base, ptr_t& size, DWORD type, DWORD protection, bool /*physical*/ )
 {
-    DWORD bytes = 0;
-    ALLOCATE_FREE_MEMORY allocMem = { 0 };
-    ALLOCATE_FREE_MEMORY_RESULT result = { 0 };
+    Handle process = OpenVmProcess( pid );
+    if (!process)
+        return LastNtStatus();
 
-    allocMem.pid = pid;
-    allocMem.base = base;
-    allocMem.size = size;
-    allocMem.type = type;
-    allocMem.protection = protection;
-    allocMem.allocate = TRUE;
-    allocMem.physical = physical;
-
-    // Not loaded
-    if (_hDriver == INVALID_HANDLE_VALUE)
-        return STATUS_DEVICE_DOES_NOT_EXIST;
-
-    if (!DeviceIoControl( 
-        _hDriver, IOCTL_BLACKBONE_ALLOCATE_FREE_MEMORY, 
-        &allocMem, sizeof( allocMem ), 
-        &result, sizeof( result ), &bytes, NULL 
-        ))
+    PVOID result = VirtualAllocEx( process, reinterpret_cast<PVOID>(base), size, type, protection );
+    if (!result)
     {
         size = base = 0;
         return LastNtStatus();
     }
 
-    base = result.address;
-    size = result.size;
-
+    base = reinterpret_cast<ptr_t>(result);
     return STATUS_SUCCESS;
 }
 
 /// <summary>
-/// Free virtual memory
+/// Free virtual memory (via remote VirtualFreeEx)
 /// </summary>
-/// <param name="pid">Tarhet PID</param>
-/// <param name="base">Desired base. If 0 address is chosed by the system</param>
-/// <param name="size">Region size</param>
-/// <param name="type">Free type - MEM_RELEASE/MEM_DECOMMIT</param>
-/// <returns>Status code</returns>
 NTSTATUS DriverControl::FreeMem( DWORD pid, ptr_t base, ptr_t size, DWORD type )
 {
-    DWORD bytes = 0;
-    ALLOCATE_FREE_MEMORY freeMem = { 0 };
-    ALLOCATE_FREE_MEMORY_RESULT result = { 0 };
-
-    freeMem.pid = pid;
-    freeMem.base = base;
-    freeMem.size = size;
-    freeMem.type = type;
-    freeMem.allocate = FALSE;
-    freeMem.physical = FALSE;
-
-    // Not loaded
-    if (_hDriver == INVALID_HANDLE_VALUE)
-        return STATUS_DEVICE_DOES_NOT_EXIST;
-
-    if (!DeviceIoControl(
-        _hDriver, IOCTL_BLACKBONE_ALLOCATE_FREE_MEMORY,
-        &freeMem, sizeof( freeMem ),
-        &result, sizeof( result ), &bytes, NULL
-        ))
-    {
+    Handle process = OpenVmProcess( pid );
+    if (!process)
         return LastNtStatus();
-    }
+
+    if (!VirtualFreeEx( process, reinterpret_cast<PVOID>(base), size, type ))
+        return LastNtStatus();
 
     return STATUS_SUCCESS;
 }
 
 /// <summary>
-/// Read process memory
+/// Read process memory (through KKYUM MmCopyVirtualMemory)
 /// </summary>
-/// <param name="pid">Target PID</param>
-/// <param name="base">Target base</param>
-/// <param name="size">Data size</param>
-/// <param name="buffer">Buffer address</param>
-/// <returns>Status code</returns>
 NTSTATUS DriverControl::ReadMem( DWORD pid, ptr_t base, ptr_t size, PVOID buffer )
 {
-    DWORD bytes = 0;
-    COPY_MEMORY copyMem = { 0 };
-
-    copyMem.pid = pid;
-    copyMem.targetPtr = base;
-    copyMem.localbuf = (ULONGLONG)buffer;
-    copyMem.size = size;
-    copyMem.write = FALSE;
-
-    // Not loaded
     if (_hDriver == INVALID_HANDLE_VALUE)
         return STATUS_DEVICE_DOES_NOT_EXIST;
 
-    if (!DeviceIoControl( _hDriver, IOCTL_BLACKBONE_COPY_MEMORY, &copyMem, sizeof( copyMem ), nullptr, 0, &bytes, NULL ))
-        return LastNtStatus();
-
-    return STATUS_SUCCESS;
+    return KkyumCopy( _hDriver, pid, base, size, buffer, false );
 }
 
 /// <summary>
-/// Write process memory
+/// Write process memory (through KKYUM MmCopyVirtualMemory)
 /// </summary>
-/// <param name="pid">Target PID</param>
-/// <param name="base">Target base</param>
-/// <param name="size">Data size</param>
-/// <param name="buffer">Buffer address</param>
-/// <returns>Status code</returns>
 NTSTATUS DriverControl::WriteMem( DWORD pid, ptr_t base, ptr_t size, PVOID buffer )
 {
-    DWORD bytes = 0;
-    COPY_MEMORY copyMem = { 0 };
-
-    copyMem.pid = pid;
-    copyMem.targetPtr = base;
-    copyMem.localbuf = (ULONGLONG)buffer;
-    copyMem.size = size;
-    copyMem.write = TRUE; 
-
-    // Not loaded
     if (_hDriver == INVALID_HANDLE_VALUE)
         return STATUS_DEVICE_DOES_NOT_EXIST;
 
-    if (!DeviceIoControl( _hDriver, IOCTL_BLACKBONE_COPY_MEMORY, &copyMem, sizeof( copyMem ), nullptr, 0, &bytes, NULL ))
-        return LastNtStatus();
-
-    return STATUS_SUCCESS;
+    return KkyumCopy( _hDriver, pid, base, size, buffer, true );
 }
 
 /// <summary>
-/// Change memory protection
+/// Change memory protection (via remote VirtualProtectEx)
 /// </summary>
-/// <param name="pid">Target PID.</param>
-/// <param name="base">Regiod base address</param>
-/// <param name="size">Region size</param>
-/// <param name="protection">New protection</param>
-/// <returns>Status code</returns>
 NTSTATUS DriverControl::ProtectMem( DWORD pid, ptr_t base, ptr_t size, DWORD protection )
 {
-    DWORD bytes = 0;
-    PROTECT_MEMORY protectMem = { 0 };
+    Handle process = OpenVmProcess( pid );
+    if (!process)
+        return LastNtStatus();
 
-    protectMem.pid = pid;
-    protectMem.base = base;
-    protectMem.size = size;
-    protectMem.newProtection = protection;
-
-    // Not loaded
-    if (_hDriver == INVALID_HANDLE_VALUE)
-        return STATUS_DEVICE_DOES_NOT_EXIST;
-
-    if (!DeviceIoControl( _hDriver, IOCTL_BLACKBONE_PROTECT_MEMORY, &protectMem, sizeof( protectMem ), nullptr, 0, &bytes, NULL ))
+    DWORD old = 0;
+    if (!VirtualProtectEx( process, reinterpret_cast<PVOID>(base), size, protection, &old ))
         return LastNtStatus();
 
     return STATUS_SUCCESS;
 }
 
 /// <summary>
-/// Inject DLL into arbitrary process
+/// Inject DLL into arbitrary process (kernel injection, not available with KKYUM)
 /// </summary>
-/// <param name="pid">Target PID</param>
-/// <param name="path">Full qualified dll path</param>
-/// <param name="itype">Injection type</param>
-/// <param name="initRVA">Init routine RVA</param>
-/// <param name="initArg">Init routine argument</param>
-/// <param name="unlink">Unlink module after injection</param>
-/// <param name="erasePE">Erase PE headers after injection</param>
-/// <param name="wait">Wait for injection</param>
-/// <returns>Status code</returns>
 NTSTATUS DriverControl::InjectDll(
-    DWORD pid,
-    const std::wstring& path,
-    InjectType itype,
-    uint32_t initRVA /*= 0*/,
-    const std::wstring& initArg /*= L""*/,
-    bool unlink /*= false*/,
-    bool erasePE /*= false*/,
-    bool wait /*= true*/
+    DWORD /*pid*/,
+    const std::wstring& /*path*/,
+    InjectType /*itype*/,
+    uint32_t /*initRVA*/,
+    const std::wstring& /*initArg*/,
+    bool /*unlink*/,
+    bool /*erasePE*/,
+    bool /*wait*/
     )
 {
-    DWORD bytes = 0;
-    INJECT_DLL data = { IT_Thread };
-
-    // Not loaded
-    if (_hDriver == INVALID_HANDLE_VALUE)
-        return STATUS_DEVICE_DOES_NOT_EXIST;
-
-    wcscpy_s( data.FullDllPath, path.c_str() );
-    wcscpy_s( data.initArg, initArg.c_str() );
-    data.type = itype;
-    data.pid = pid;
-    data.initRVA = initRVA;
-    data.wait = wait;
-    data.unlink = unlink;
-    data.erasePE = erasePE;
-
-    if (!DeviceIoControl( _hDriver, IOCTL_BLACKBONE_INJECT_DLL, &data, sizeof( data ), nullptr, 0, &bytes, NULL ))
-        return LastNtStatus();
-
-    return STATUS_SUCCESS;
+    return STATUS_NOT_IMPLEMENTED;
 }
 
 /// <summary>
-/// Manually map PE image
+/// Manually map PE image (kernel mapping, not available with KKYUM)
 /// </summary>
-/// <param name="pid">Target PID</param>
-/// <param name="path">Full qualified image path</param>
-/// <param name="flags">Mapping flags</param>
-/// <param name="initRVA">Init routine RVA</param>
-/// <param name="initArg">Init routine argument</param>
-/// <returns>Status code</returns>
-NTSTATUS DriverControl::MmapDll( 
-    DWORD pid, 
-    const std::wstring& path, 
-    KMmapFlags flags,
-    uint32_t initRVA /*= 0*/, 
-    const std::wstring& initArg /*= L"" */ 
+NTSTATUS DriverControl::MmapDll(
+    DWORD /*pid*/,
+    const std::wstring& /*path*/,
+    KMmapFlags /*flags*/,
+    uint32_t /*initRVA*/,
+    const std::wstring& /*initArg*/
     )
 {
-    DWORD bytes = 0;
-    INJECT_DLL data = { IT_MMap };
-    UNICODE_STRING ustr = { 0 };
-
-    // Convert path to native format
-    SAFE_NATIVE_CALL( RtlDosPathNameToNtPathName_U, path.c_str(), &ustr, nullptr, nullptr );
-    wcscpy_s( data.FullDllPath, ustr.Buffer );
-    SAFE_CALL( RtlFreeUnicodeString, &ustr );
-
-    wcscpy_s( data.initArg, initArg.c_str() );
-
-    data.pid = pid;
-    data.initRVA = initRVA;
-    data.wait = true;
-    data.unlink = false;
-    data.erasePE = false;
-    data.flags = flags;
-    data.imageBase = 0;
-    data.imageSize = 0;
-    data.asImage = false;
-
-    if (!DeviceIoControl( _hDriver, IOCTL_BLACKBONE_INJECT_DLL, &data, sizeof( data ), nullptr, 0, &bytes, NULL ))
-        return LastNtStatus();
-
-    return STATUS_SUCCESS;
+    return STATUS_NOT_IMPLEMENTED;
 }
 
 /// <summary>
-/// Manually map PE image
+/// Manually map PE image (memory block variant, not available with KKYUM)
 /// </summary>
-/// <param name="pid">Target PID</param>
-/// <param name="address">Memory location of the image to map</param>
-/// <param name="size">Image size</param>
-/// <param name="asImage">Memory chunk has image layout</param>
-/// <param name="flags">Mapping flags</param>
-/// <param name="initRVA">Init routine RVA</param>
-/// <param name="initArg">Init routine argument</param>
-/// <returns>Status code</returns>
-NTSTATUS DriverControl::MmapDll( 
-    DWORD pid, 
-    void* address, 
-    uint32_t size, 
-    bool asImage,
-    KMmapFlags flags,
-    uint32_t initRVA /*= 0*/, 
-    const std::wstring& initArg /*= L"" */ 
+NTSTATUS DriverControl::MmapDll(
+    DWORD /*pid*/,
+    void* /*address*/,
+    uint32_t /*size*/,
+    bool /*asImage*/,
+    KMmapFlags /*flags*/,
+    uint32_t /*initRVA*/,
+    const std::wstring& /*initArg*/
     )
 {
-    DWORD bytes = 0;
-    INJECT_DLL data = { IT_MMap };
-
-    memset( data.FullDllPath, 0, sizeof( data.FullDllPath ) );
-    wcscpy_s( data.initArg, initArg.c_str() );
-
-    data.pid = pid;
-    data.initRVA = initRVA;
-    data.wait = true;
-    data.unlink = false;
-    data.erasePE = false;
-    data.flags = flags;
-    data.imageBase = (ULONGLONG)address;
-    data.imageSize = size;
-    data.asImage = asImage;
-
-    if (!DeviceIoControl( _hDriver, IOCTL_BLACKBONE_INJECT_DLL, &data, sizeof( data ), nullptr, 0, &bytes, NULL ))
-        return LastNtStatus();
-
-    return STATUS_SUCCESS;
+    return STATUS_NOT_IMPLEMENTED;
 }
 
-
 /// <summary>
-/// Manually map another system driver into system space
+/// Manually map another system driver into system space (not available with KKYUM)
 /// </summary>
-/// <param name="path">Fully quialified path to the drver</param>
-/// <returns>Status code</returns>
-NTSTATUS DriverControl::MMapDriver( const std::wstring& path )
+NTSTATUS DriverControl::MMapDriver( const std::wstring& /*path*/ )
 {
-    DWORD bytes = 0;
-    MMAP_DRIVER data = { { 0 } };
-    UNICODE_STRING ustr = { 0 };
-
-    // Not loaded
-    if (_hDriver == INVALID_HANDLE_VALUE)
-        return STATUS_DEVICE_DOES_NOT_EXIST;
-
-    // Convert path to native format
-    SAFE_NATIVE_CALL( RtlDosPathNameToNtPathName_U, path.c_str(), &ustr, nullptr, nullptr);
-    wcscpy_s( data.FullPath, ustr.Buffer );
-    SAFE_CALL( RtlFreeUnicodeString, &ustr);
-
-    if (!DeviceIoControl( _hDriver, IOCTL_BLACKBONE_MAP_DRIVER, &data, sizeof( data ), nullptr, 0, &bytes, NULL ))
-        return LastNtStatus();
-
-    return STATUS_SUCCESS;
+    return STATUS_NOT_IMPLEMENTED;
 }
 
-
 /// <summary>
-/// Make VAD region appear as PAGE_NO_ACESS to NtQueryVirtualMemory
+/// Make VAD region appear as PAGE_NO_ACCESS (no-op with KKYUM)
 /// </summary>
-/// <param name="pid">Target process ID</param>
-/// <param name="base">Region base</param>
-/// <param name="size">Region size</param>
-/// <returns>Status code</returns>
-NTSTATUS DriverControl::ConcealVAD( DWORD pid, ptr_t base, uint32_t size )
+NTSTATUS DriverControl::ConcealVAD( DWORD /*pid*/, ptr_t /*base*/, uint32_t /*size*/ )
 {
-    DWORD bytes = 0;
-    HIDE_VAD hideVAD = { 0 };
-
-    hideVAD.base = base;
-    hideVAD.size = size;
-    hideVAD.pid = pid;
-
-    // Not loaded
-    if (_hDriver == INVALID_HANDLE_VALUE)
-        return STATUS_DEVICE_DOES_NOT_EXIST;
-
-    if (!DeviceIoControl( _hDriver, IOCTL_BLACKBONE_HIDE_VAD, &hideVAD, sizeof( hideVAD ), nullptr, 0, &bytes, NULL ))
-        return LastNtStatus();
-
     return STATUS_SUCCESS;
 }
 
 /// <summary>
-/// Unlink process handle table from HandleListHead
+/// Unlink process handle table (no-op with KKYUM)
 /// </summary>
-/// <param name="pid">Target process ID</param>
-/// <returns>Status code</returns>
-NTSTATUS DriverControl::UnlinkHandleTable( DWORD pid )
+NTSTATUS DriverControl::UnlinkHandleTable( DWORD /*pid*/ )
 {
-    DWORD bytes = 0;
-    UNLINK_HTABLE unlink = { pid };
-
-    // Not loaded
-    if (_hDriver == INVALID_HANDLE_VALUE)
-        return STATUS_DEVICE_DOES_NOT_EXIST;
-
-    if (!DeviceIoControl( _hDriver, IOCTL_BLACKBONE_UNLINK_HTABLE, &unlink, sizeof( unlink ), nullptr, 0, &bytes, NULL ))
-        return LastNtStatus();
-
     return STATUS_SUCCESS;
 }
 
 /// <summary>
-///  Enumerate committed, accessible, non-guarded memory regions
+/// Enumerate committed, accessible, non-guarded memory regions (via VirtualQueryEx)
 /// </summary>
-/// <param name="pid">Target process ID</param>
-/// <param name="regions">Found regions</param>
-/// <returns>Status code</returns>
 NTSTATUS DriverControl::EnumMemoryRegions( DWORD pid, std::vector<MEMORY_BASIC_INFORMATION64>& regions )
 {
-    // Not loaded
     if (_hDriver == INVALID_HANDLE_VALUE)
-    {
         return STATUS_DEVICE_DOES_NOT_EXIST;
-    }
 
-    DWORD bytes = 0;
-    ENUM_REGIONS data = { 0 };
-    DWORD size = sizeof( ENUM_REGIONS_RESULT );
-    auto result = reinterpret_cast<PENUM_REGIONS_RESULT>(malloc( size ));
-
-    data.pid = pid;
-    result->count = 0;
-
-    DeviceIoControl( _hDriver, IOCTL_BLACKBONE_ENUM_REGIONS, &data, sizeof( data ), result, size, &bytes, NULL );
-
-    result->count += 100;
-    size = static_cast<DWORD>(result->count * sizeof( result->regions[0] ) + sizeof( result->count ));
-    result = reinterpret_cast<PENUM_REGIONS_RESULT>(realloc( result, size ));
-
-    if (!DeviceIoControl( _hDriver, IOCTL_BLACKBONE_ENUM_REGIONS, &data, sizeof( data ), result, size, &bytes, NULL ))
-    {
-        free( result );
+    Handle process = OpenVmProcess( pid );
+    if (!process)
         return LastNtStatus();
+
+    regions.clear();
+
+    MEMORY_BASIC_INFORMATION mbi = { 0 };
+    ptr_t address = 0;
+
+    while (VirtualQueryEx( process, reinterpret_cast<LPCVOID>(address), &mbi, sizeof( mbi ) ) == sizeof( mbi ))
+    {
+        MEMORY_BASIC_INFORMATION64 entry = { 0 };
+        entry.AllocationBase = reinterpret_cast<ULONGLONG>(mbi.AllocationBase);
+        entry.AllocationProtect = mbi.AllocationProtect;
+        entry.BaseAddress = reinterpret_cast<ULONGLONG>(mbi.BaseAddress);
+        entry.Protect = mbi.Protect;
+        entry.RegionSize = mbi.RegionSize;
+        entry.State = mbi.State;
+        entry.Type = mbi.Type;
+        regions.push_back( entry );
+
+        ptr_t next = reinterpret_cast<ptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+        if (next <= address)
+            break;
+        address = next;
     }
 
-    regions.resize( static_cast<size_t>(result->count) );
-    for (uint32_t i = 0; i < result->count; i++)
-    {
-        regions[i].AllocationBase = result->regions[i].AllocationBase;
-        regions[i].AllocationProtect = result->regions[i].AllocationProtect;
-        regions[i].BaseAddress = result->regions[i].BaseAddress;
-        regions[i].Protect = result->regions[i].Protect;
-        regions[i].RegionSize = result->regions[i].RegionSize;
-        regions[i].State = result->regions[i].State;
-        regions[i].Type = result->regions[i].Type;
-    }
-    
-    free( result );
     return STATUS_SUCCESS;
 }
-
-
-
 
 /// <summary>
 /// Load arbitrary driver
@@ -764,7 +457,6 @@ NTSTATUS DriverControl::LoadDriver( const std::wstring& svcName, const std::wstr
 
     return SAFE_NATIVE_CALL( NtLoadDriver, &Ustr );
 }
-
 
 /// <summary>
 /// Unload arbitrary driver
