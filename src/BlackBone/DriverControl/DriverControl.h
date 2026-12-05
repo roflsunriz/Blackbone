@@ -9,6 +9,7 @@
 #include <string>
 #include <map>
 #include <vector>
+#include <functional>
 
 ENUM_OPS( KMmapFlags );
 
@@ -289,6 +290,23 @@ private:
     DriverControl( const DriverControl& ) = delete;
     DriverControl& operator = (const DriverControl&) = delete;
 
+    struct XReq { BYTE raw[0x270]; };
+
+    /// <summary>
+    /// Send xhunter1 command (IRP_MJ_WRITE); returns NTSTATUS, optional response
+    /// </summary>
+    NTSTATUS XhunterCmd( DWORD opcode, const std::function<void( XReq& )>& fill, std::vector<BYTE>* response );
+
+    /// <summary>
+    /// Unlock gated opcodes for the current process
+    /// </summary>
+    NTSTATUS XhunterUnlock();
+
+    /// <summary>
+    /// Cached PROCESS_ALL_ACCESS handle for a target PID
+    /// </summary>
+    HANDLE GetTargetHandle( DWORD pid );
+
     /// <summary>
     /// Load arbitrary driver
     /// </summary>
@@ -314,6 +332,8 @@ private:
 private:
     Handle _hDriver;
     NTSTATUS _loadStatus = STATUS_NOT_FOUND;
+    std::map<DWORD, HANDLE> _targets;
+    BYTE _resp[1024];
 };
 
 // Syntax sugar
