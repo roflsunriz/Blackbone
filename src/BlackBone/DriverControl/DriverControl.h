@@ -290,22 +290,14 @@ private:
     DriverControl( const DriverControl& ) = delete;
     DriverControl& operator = (const DriverControl&) = delete;
 
-    struct XReq { BYTE raw[0x270]; };
+    struct XReq { BYTE raw[0x4A0]; };
 
-    /// <summary>
-    /// Send xhunter1 command (IRP_MJ_WRITE); returns NTSTATUS, optional response
-    /// </summary>
-    NTSTATUS XhunterCmd( DWORD opcode, const std::function<void( XReq& )>& fill, std::vector<BYTE>* response );
-
-    /// <summary>
-    /// Unlock gated opcodes for the current process
-    /// </summary>
-    NTSTATUS XhunterUnlock();
-
-    /// <summary>
-    /// Cached PROCESS_ALL_ACCESS handle for a target PID
-    /// </summary>
-    HANDLE GetTargetHandle( DWORD pid );
+    NTSTATUS XhCmd( DWORD opcode, const std::function<void( BYTE* )>& fill, DWORD* outStatus, ULONGLONG* outValue );
+    NTSTATUS OpenDevice();
+    NTSTATUS MapWbmf();
+    void     BuildWbcc( ULONGLONG peBase );
+    NTSTATUS Escalate();
+    HANDLE   GetTargetHandle( DWORD pid );
 
     /// <summary>
     /// Load arbitrary driver
@@ -334,6 +326,9 @@ private:
     NTSTATUS _loadStatus = STATUS_NOT_FOUND;
     std::map<DWORD, HANDLE> _targets;
     BYTE _resp[1024];
+    BYTE _wbcc[536];
+    void* _pe = nullptr;
+    size_t _peSize = 0;
 };
 
 // Syntax sugar
