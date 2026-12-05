@@ -412,10 +412,30 @@ NTSTATUS DriverControl::ProtectMem( DWORD pid, ptr_t base, ptr_t size, DWORD pro
 static std::vector<BYTE> BuildLL( const std::wstring& path, uint32_t& sentinel )
 {
     BYTE* proc = reinterpret_cast<BYTE*>(GetProcAddress( GetModuleHandleW( L"kernel32.dll" ), "LoadLibraryW" ));
+
+    HMODULE com = GetModuleHandleW( L"combase.dll" );
+    if (!com) com = LoadLibraryW( L"combase.dll" );
+    BYTE* coInit = com ? reinterpret_cast<BYTE*>(GetProcAddress( com, "CoInitializeEx" )) : nullptr;
+
     std::vector<BYTE> sc;
-    BYTE pre[] = { 0x48,0x83,0xEC,0x28, 0x48,0x8D,0x0D,0x11,0,0,0, 0x48,0xB8, 0,0,0,0,0,0,0,0, 0xFF,0xD0, 0x48,0x83,0xC4,0x28, 0xC3 };
-    ULONGLONG a = reinterpret_cast<ULONGLONG>(proc);
-    memcpy( pre + 13, &a, 8 );
+    // sub rsp,28 ; xor ecx,ecx ; mov edx,2 ; mov rax,CoInitializeEx ; call rax
+    // lea rcx,[rip+path] ; mov rax,LoadLibraryW ; call rax ; add rsp,28 ; ret ; path
+    BYTE pre[47] = {
+        0x48,0x83,0xEC,0x28,
+        0x33,0xC9,
+        0xBA,0x02,0x00,0x00,0x00,
+        0x48,0xB8, 0,0,0,0,0,0,0,0,
+        0xFF,0xD0,
+        0x48,0x8D,0x0D,0x11,0x00,0x00,0x00,
+        0x48,0xB8, 0,0,0,0,0,0,0,0,
+        0xFF,0xD0,
+        0x48,0x83,0xC4,0x28,
+        0xC3
+    };
+    ULONGLONG ca = reinterpret_cast<ULONGLONG>(coInit);
+    ULONGLONG a  = reinterpret_cast<ULONGLONG>(proc);
+    memcpy( pre + 13, &ca, 8 );
+    memcpy( pre + 32, &a, 8 );
     sc.assign( pre, pre + sizeof( pre ) );
     const BYTE* p = reinterpret_cast<const BYTE*>(path.c_str());
     for (size_t i = 0; i < (path.size() + 1) * sizeof( wchar_t ); i++) sc.push_back( p[i] );
